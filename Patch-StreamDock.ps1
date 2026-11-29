@@ -482,6 +482,57 @@ function Get-Sha256Hex {
     }
 }
 
+function Assert-ExactByteDiffs {
+    param(
+        [byte[]]$Before,
+        [byte[]]$After,
+        [hashtable]$ExpectedBytes
+    )
+
+    if ($Before.Length -ne $After.Length) {
+        Throw-PatchError "Self-check failed: file length changed ($($Before.Length) -> $($After.Length))."
+    }
+
+    $sortedOffsets = @($ExpectedBytes.Keys | Sort-Object)
+    $shaBefore = [System.Security.Cryptography.SHA256]::Create()
+    $shaAfter = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $cursor = 0
+        foreach ($off in $sortedOffsets) {
+            if ($off -lt 0 -or $off -ge $Before.Length) {
+                Throw-PatchError ("Self-check failed: offset 0x{0:x} out of range." -f $off)
+            }
+            $expectedVal = [byte]$ExpectedBytes[$off]
+            if ($Before[$off] -eq $After[$off] -or $After[$off] -ne $expectedVal) {
+                Throw-PatchError ("Self-check failed: byte at 0x{0:x} did not change to 0x{1:x2}." -f $off, $expectedVal)
+            }
+            $segLen = $off - $cursor
+            if ($segLen -gt 0) {
+                [void]$shaBefore.TransformBlock($Before, $cursor, $segLen, $null, 0)
+                [void]$shaAfter.TransformBlock($After, $cursor, $segLen, $null, 0)
+            }
+            $cursor = $off + 1
+        }
+        $tailLen = $Before.Length - $cursor
+        if ($tailLen -gt 0) {
+            [void]$shaBefore.TransformBlock($Before, $cursor, $tailLen, $null, 0)
+            [void]$shaAfter.TransformBlock($After, $cursor, $tailLen, $null, 0)
+        }
+        $empty = [byte[]]@()
+        [void]$shaBefore.TransformFinalBlock($empty, 0, 0)
+        [void]$shaAfter.TransformFinalBlock($empty, 0, 0)
+
+        $h1 = [BitConverter]::ToString($shaBefore.Hash)
+        $h2 = [BitConverter]::ToString($shaAfter.Hash)
+        if ($h1 -ne $h2) {
+            Throw-PatchError 'Self-check failed: unexpected modification detected outside target patch offset(s).'
+        }
+    } finally {
+        $shaBefore.Dispose()
+        $shaAfter.Dispose()
+    }
+}
+
 function Assert-TargetNotRunning {
     param([string]$TargetPath)
 
@@ -665,27 +716,13 @@ try {
         $patched = [byte[]]::new($original.Length)
         [Array]::Copy($original, $patched, $original.Length)
 
-        $expectedOffsets = New-Object System.Collections.Generic.HashSet[int]
+        $expectedBytes = @{}
         foreach ($st in $toFlip) {
             $patched[$st.FileOffset] = $st.Spec.PatchedByte
-            [void]$expectedOffsets.Add($st.FileOffset)
+            $expectedBytes[$st.FileOffset] = $st.Spec.PatchedByte
         }
 
-        $actualDiffs = New-Object System.Collections.Generic.List[int]
-        for ($i = 0; $i -lt $original.Length; $i++) {
-            if ($original[$i] -ne $patched[$i]) {
-                $actualDiffs.Add($i)
-            }
-        }
-
-        if ($actualDiffs.Count -ne $expectedOffsets.Count) {
-            Throw-PatchError "Self-check failed: expected $($expectedOffsets.Count) byte diff(s), got $($actualDiffs.Count)."
-        }
-        foreach ($diffOff in $actualDiffs) {
-            if (-not $expectedOffsets.Contains($diffOff)) {
-                Throw-PatchError ("Self-check failed: unexpected diff at 0x{0:x}." -f $diffOff)
-            }
-        }
+        Assert-ExactByteDiffs -Before $original -After $patched -ExpectedBytes $expectedBytes
 
         $verifyStatuses = Inspect-AllPatches -Data $patched -WithK1Pro $withK1Pro
         if (@($verifyStatuses | Where-Object { $_.State -ne 'patched' }).Count -gt 0) {
@@ -695,7 +732,7 @@ try {
         Invoke-AtomicWriteBytes -TargetPath $resolvedTarget -Payload $patched
         $newHash = Get-Sha256Hex -Data ([System.IO.File]::ReadAllBytes($resolvedTarget))
 
-        Write-LogLine "Applied $($actualDiffs.Count) byte change(s)."
+        Write-LogLine "Applied $($expectedBytes.Count) byte change(s)."
         Write-LogLine "Old SHA-256: $origHash"
         Write-LogLine "New SHA-256: $newHash"
         foreach ($st in $verifyStatuses) {
@@ -741,27 +778,13 @@ try {
         $reverted = [byte[]]::new($current.Length)
         [Array]::Copy($current, $reverted, $current.Length)
 
-        $expectedOffsets = New-Object System.Collections.Generic.HashSet[int]
+        $expectedBytes = @{}
         foreach ($st in $toRevert) {
             $reverted[$st.FileOffset] = $st.Spec.UnpatchedByte
-            [void]$expectedOffsets.Add($st.FileOffset)
+            $expectedBytes[$st.FileOffset] = $st.Spec.UnpatchedByte
         }
 
-        $actualDiffs = New-Object System.Collections.Generic.List[int]
-        for ($i = 0; $i -lt $current.Length; $i++) {
-            if ($current[$i] -ne $reverted[$i]) {
-                $actualDiffs.Add($i)
-            }
-        }
-
-        if ($actualDiffs.Count -ne $expectedOffsets.Count) {
-            Throw-PatchError "Self-check failed: expected $($expectedOffsets.Count) byte diff(s), got $($actualDiffs.Count)."
-        }
-        foreach ($diffOff in $actualDiffs) {
-            if (-not $expectedOffsets.Contains($diffOff)) {
-                Throw-PatchError ("Self-check failed: unexpected diff at 0x{0:x}." -f $diffOff)
-            }
-        }
+        Assert-ExactByteDiffs -Before $current -After $reverted -ExpectedBytes $expectedBytes
 
         $verifyStatuses = Inspect-AllPatches -Data $reverted -WithK1Pro $withK1Pro
         if (@($verifyStatuses | Where-Object { $_.State -ne 'unpatched' }).Count -gt 0) {
@@ -771,7 +794,7 @@ try {
         Invoke-AtomicWriteBytes -TargetPath $resolvedTarget -Payload $reverted
         $newHash = Get-Sha256Hex -Data ([System.IO.File]::ReadAllBytes($resolvedTarget))
 
-        Write-LogLine "Reverted $($actualDiffs.Count) byte change(s)."
+        Write-LogLine "Reverted $($expectedBytes.Count) byte change(s)."
         Write-LogLine "Old SHA-256: $curHash"
         Write-LogLine "New SHA-256: $newHash"
         foreach ($st in $verifyStatuses) {

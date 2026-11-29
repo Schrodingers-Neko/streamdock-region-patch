@@ -6,7 +6,7 @@ Point-and-click Windows GUI (`StreamDock-Patcher.cmd`) plus standalone **PowerSh
 
 ## Quick Start (No Terminal Needed)
 
-1. Download **`StreamDock-Region-Patch-v1.0.0.zip`** from the [GitHub Releases](https://github.com/Schrodingers-Neko/streamdock-region-patch/releases/latest) page and extract it.
+1. Download **`StreamDock-Region-Patch-v1.0.1.zip`** from the [GitHub Releases](https://github.com/Schrodingers-Neko/streamdock-region-patch/releases/latest) page and extract it.
 2. Double-click **`StreamDock-Patcher.cmd`**.
    *(If Windows SmartScreen shows "Windows protected your PC", click **More info → Run anyway** — every file in the zip is readable plain text that you can inspect in Notepad.)*
 3. Click **Patch (Enable English)** and approve the Administrator (UAC) prompt (if Stream Dock is running, the window will offer to close it for you).

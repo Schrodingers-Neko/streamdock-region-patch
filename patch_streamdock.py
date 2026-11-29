@@ -504,6 +504,33 @@ def run_check(target: Path, include_k1pro: bool) -> int:
     return 0
 
 
+def assert_exact_byte_diffs(
+    before: bytes, after: bytes | bytearray, expected: dict[int, int]
+) -> None:
+    """Verify only the expected offsets changed and equal their target values."""
+    if len(before) != len(after):
+        raise PatchError(f"Self-check failed: file length changed ({len(before)} -> {len(after)}).")
+
+    mv_before = memoryview(before)
+    mv_after = memoryview(after)
+    cursor = 0
+    for off in sorted(expected):
+        if not (0 <= off < len(before)):
+            raise PatchError(f"Self-check failed: offset {hex(off)} out of range.")
+        target_val = expected[off]
+        if before[off] == after[off] or after[off] != target_val:
+            raise PatchError(
+                f"Self-check failed: byte at {hex(off)} did not change to {hex(target_val)}."
+            )
+        if mv_before[cursor:off] != mv_after[cursor:off]:
+            raise PatchError(
+                f"Self-check failed: unexpected diff in range [{hex(cursor)}, {hex(off)})."
+            )
+        cursor = off + 1
+    if mv_before[cursor:] != mv_after[cursor:]:
+        raise PatchError(f"Self-check failed: unexpected diff in tail starting at {hex(cursor)}.")
+
+
 def run_apply(target: Path, include_k1pro: bool, no_backup: bool) -> int:
     ensure_target_not_running(target)
     original = target.read_bytes()
@@ -531,17 +558,12 @@ def run_apply(target: Path, include_k1pro: bool, no_backup: bool) -> int:
             print(f"Preserving existing backup: {backup}")
 
     patched = bytearray(original)
-    expected_offsets: set[int] = set()
+    expected_bytes: dict[int, int] = {}
     for st in to_flip:
         patched[st.file_offset] = st.spec.patched_byte
-        expected_offsets.add(st.file_offset)
+        expected_bytes[st.file_offset] = st.spec.patched_byte
 
-    diffs = [i for i in range(len(original)) if original[i] != patched[i]]
-    if len(diffs) != len(expected_offsets) or set(diffs) != expected_offsets:
-        raise PatchError(
-            f"Self-check failed: expected diffs at {sorted(hex(x) for x in expected_offsets)}, "
-            f"got {sorted(hex(x) for x in diffs)}."
-        )
+    assert_exact_byte_diffs(original, patched, expected_bytes)
 
     patched_bytes = bytes(patched)
     _, verify_statuses = inspect_all(patched_bytes, include_k1pro)
@@ -550,7 +572,7 @@ def run_apply(target: Path, include_k1pro: bool, no_backup: bool) -> int:
 
     atomic_write_bytes(target, patched_bytes)
     new_hash = sha256_bytes(target.read_bytes())
-    print(f"Applied {len(diffs)} byte change(s).")
+    print(f"Applied {len(expected_bytes)} byte change(s).")
     print(f"Old SHA-256: {orig_hash}")
     print(f"New SHA-256: {new_hash}")
     for st in verify_statuses:
@@ -590,17 +612,12 @@ def run_revert(target: Path, include_k1pro: bool, from_backup: bool) -> int:
         return 0
 
     reverted = bytearray(current)
-    expected_offsets: set[int] = set()
+    expected_bytes: dict[int, int] = {}
     for st in to_revert:
         reverted[st.file_offset] = st.spec.unpatched_byte
-        expected_offsets.add(st.file_offset)
+        expected_bytes[st.file_offset] = st.spec.unpatched_byte
 
-    diffs = [i for i in range(len(current)) if current[i] != reverted[i]]
-    if len(diffs) != len(expected_offsets) or set(diffs) != expected_offsets:
-        raise PatchError(
-            f"Self-check failed: expected diffs at {sorted(hex(x) for x in expected_offsets)}, "
-            f"got {sorted(hex(x) for x in diffs)}."
-        )
+    assert_exact_byte_diffs(current, reverted, expected_bytes)
 
     reverted_bytes = bytes(reverted)
     _, verify_statuses = inspect_all(reverted_bytes, include_k1pro)
@@ -609,7 +626,7 @@ def run_revert(target: Path, include_k1pro: bool, from_backup: bool) -> int:
 
     atomic_write_bytes(target, reverted_bytes)
     new_hash = sha256_bytes(target.read_bytes())
-    print(f"Reverted {len(diffs)} byte change(s).")
+    print(f"Reverted {len(expected_bytes)} byte change(s).")
     print(f"Old SHA-256: {cur_hash}")
     print(f"New SHA-256: {new_hash}")
     for st in verify_statuses:

@@ -76,7 +76,8 @@ function Invoke-PatcherCli {
     param(
         [string]$TargetPath,
         [string]$Mode,
-        [bool]$IncludeK1Pro
+        [bool]$IncludeK1Pro,
+        [bool]$PumpEvents = $false
     )
 
     $patchScript = Join-Path -Path $PSScriptRoot -ChildPath 'Patch-StreamDock.ps1'
@@ -117,6 +118,12 @@ function Invoke-PatcherCli {
         [void]$proc.Start()
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
+        while (-not $proc.HasExited) {
+            if ($PumpEvents) {
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+            Start-Sleep -Milliseconds 50
+        }
         $proc.WaitForExit()
         $stdout = $outTask.Result
         $stderr = $errTask.Result
@@ -285,8 +292,11 @@ $lblFooter.Size = New-Object System.Drawing.Size(608, 22)
 $lblFooter.ForeColor = [System.Drawing.Color]::DimGray
 $form.Controls.Add($lblFooter)
 
+$script:IsBusy = $false
+
 $setBusy = {
     param([bool]$Busy)
+    $script:IsBusy = $Busy
     if ($Busy) {
         $form.UseWaitCursor = $true
         $btnPatch.Enabled = $false
@@ -316,7 +326,7 @@ $refreshStatus = {
         return
     }
 
-    $res = Invoke-PatcherCli -TargetPath $path -Mode 'Check' -IncludeK1Pro ([bool]$chkK1Pro.Checked)
+    $res = Invoke-PatcherCli -TargetPath $path -Mode 'Check' -IncludeK1Pro ([bool]$chkK1Pro.Checked) -PumpEvents (-not [bool]$SelfTest)
     $combined = ($res.StdOut + "`n" + $res.StdErr).Trim()
     $txtLog.Text = ($combined -replace "`r?`n", "`r`n")
 
@@ -367,7 +377,15 @@ $runAction = {
     & $setBusy $true
     $savedLog = ''
     try {
-        $res = Invoke-PatcherCli -TargetPath $path -Mode $ActionMode -IncludeK1Pro ([bool]$chkK1Pro.Checked)
+        if ($ActionMode -eq 'Apply') {
+            $lblStatus.Text = 'Status: Applying patch (approve UAC prompt if shown)...'
+        } else {
+            $lblStatus.Text = 'Status: Restoring original (approve UAC prompt if shown)...'
+        }
+        $lblStatus.ForeColor = [System.Drawing.SystemColors]::ControlText
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $res = Invoke-PatcherCli -TargetPath $path -Mode $ActionMode -IncludeK1Pro ([bool]$chkK1Pro.Checked) -PumpEvents (-not [bool]$SelfTest)
         $combined = ($res.StdOut + "`n" + $res.StdErr).Trim()
         & $refreshStatus
         if (-not [string]::IsNullOrEmpty($combined)) {
@@ -443,6 +461,13 @@ if ($SelfTest) {
     $form.Dispose()
     exit 0
 }
+
+$form.Add_FormClosing({
+    param($sender, $e)
+    if ($script:IsBusy) {
+        $e.Cancel = $true
+    }
+})
 
 $form.Add_Shown({
     & $refreshStatus
