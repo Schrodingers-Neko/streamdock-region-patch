@@ -1,0 +1,789 @@
+<#
+.SYNOPSIS
+    Idempotent, anchor-verified patcher for StreamDock.exe mainland China language lock.
+
+.DESCRIPTION
+    Parses the PE32+ (x64) headers of StreamDock.exe, locates the region-gate instruction
+    via masked byte patterns and .rdata string-xref anchors, and safely checks, applies,
+    or reverts the 1-byte patch (plus optional K1Pro dropdown patch).
+#>
+[CmdletBinding()]
+param(
+    [Parameter()]
+    [string]$Target = 'C:\Program Files (x86)\StreamDock\StreamDock.exe',
+
+    [Parameter()]
+    [ValidateSet('Check', 'Apply', 'Revert')]
+    [string]$Mode = 'Check',
+
+    [Parameter()]
+    [switch]$IncludeK1Pro,
+
+    [Parameter()]
+    [switch]$FromBackup,
+
+    [Parameter()]
+    [switch]$NoBackup,
+
+    [Parameter()]
+    [switch]$NoElevate,
+
+    [Parameter(DontShow = $true)]
+    [switch]$ElevatedChild,
+
+    [Parameter(DontShow = $true)]
+    [string]$OutputLog
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$Script:DefaultTarget = 'C:\Program Files (x86)\StreamDock\StreamDock.exe'
+
+function Throw-PatchError {
+    param([string]$Message)
+    throw [System.InvalidOperationException]::new($Message)
+}
+
+function Test-IsAdministrator {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [System.Security.Principal.WindowsPrincipal]::new($identity)
+    return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Write-LogLine {
+    param([string]$Message)
+    if (-not [string]::IsNullOrEmpty($Script:ActiveOutputLog)) {
+        [System.IO.File]::AppendAllText($Script:ActiveOutputLog, $Message + [Environment]::NewLine, [System.Text.Encoding]::UTF8)
+    }
+    Write-Output $Message
+}
+
+function Format-CliArg {
+    param([string]$Value)
+    return '"' + $Value.Replace('"', '\"') + '"'
+}
+
+function Parse-Pe32Plus {
+    param([byte[]]$Data)
+
+    if ($Data.Length -lt 0x40 -or $Data[0] -ne 0x4D -or $Data[1] -ne 0x5A) {
+        Throw-PatchError 'Target is not a valid MZ executable.'
+    }
+
+    $eLfanew = [BitConverter]::ToUInt32($Data, 0x3C)
+    if ($eLfanew + 24 -gt $Data.Length -or
+        $Data[$eLfanew] -ne 0x50 -or $Data[$eLfanew + 1] -ne 0x45 -or
+        $Data[$eLfanew + 2] -ne 0x00 -or $Data[$eLfanew + 3] -ne 0x00) {
+        Throw-PatchError 'Target does not contain a valid PE signature.'
+    }
+
+    $numSections = [BitConverter]::ToUInt16($Data, $eLfanew + 6)
+    $optHeaderSize = [BitConverter]::ToUInt16($Data, $eLfanew + 20)
+    $optOff = [int]$eLfanew + 24
+
+    if ($optOff + $optHeaderSize -gt $Data.Length -or $optHeaderSize -lt 32) {
+        Throw-PatchError 'PE optional header is truncated or malformed.'
+    }
+
+    $magic = [BitConverter]::ToUInt16($Data, $optOff)
+    if ($magic -ne 0x20B) {
+        Throw-PatchError ("Expected PE32+ (0x20b) executable, got magic 0x{0:x}." -f $magic)
+    }
+
+    $imageBase = [BitConverter]::ToUInt64($Data, $optOff + 24)
+    $secOff = $optOff + [int]$optHeaderSize
+    if ($secOff + ([int]$numSections * 40) -gt $Data.Length) {
+        Throw-PatchError 'PE section table exceeds file bounds.'
+    }
+
+    $sections = @{}
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $entry = $secOff + ($i * 40)
+        $rawName = $Data[$entry..($entry + 7)]
+        $zeroIdx = [Array]::IndexOf($rawName, [byte]0)
+        $nameLen = if ($zeroIdx -ge 0) { $zeroIdx } else { 8 }
+        $name = [System.Text.Encoding]::ASCII.GetString($rawName, 0, $nameLen)
+
+        $vsize = [BitConverter]::ToUInt32($Data, $entry + 8)
+        $vaddr = [BitConverter]::ToUInt32($Data, $entry + 12)
+        $rsize = [BitConverter]::ToUInt32($Data, $entry + 16)
+        $rptr = [BitConverter]::ToUInt32($Data, $entry + 20)
+
+        if (([int64]$rptr + [int64]$rsize) -gt $Data.Length) {
+            Throw-PatchError "PE section '$name' raw data extends past EOF."
+        }
+
+        $sections[$name] = [PSCustomObject]@{
+            Name           = $name
+            VirtualSize    = [uint64]$vsize
+            VirtualAddress = [uint64]$vaddr
+            RawSize        = [int]$rsize
+            RawPointer     = [int]$rptr
+        }
+    }
+
+    if (-not $sections.ContainsKey('.text')) {
+        Throw-PatchError "Required PE section '.text' not found."
+    }
+    if (-not $sections.ContainsKey('.rdata')) {
+        Throw-PatchError "Required PE section '.rdata' not found."
+    }
+
+    return [PSCustomObject]@{
+        ImageBase = [uint64]$imageBase
+        Sections  = $sections
+    }
+}
+
+function Read-CStrAtVa {
+    param(
+        [byte[]]$Data,
+        [PSCustomObject]$Pe,
+        [uint64]$Va,
+        [int]$MaxLen = 256
+    )
+
+    if ($Va -lt $Pe.ImageBase) {
+        return $null
+    }
+
+    $rdata = $Pe.Sections['.rdata']
+    $rva = $Va - $Pe.ImageBase
+    $span = if ($rdata.VirtualSize -gt 0) {
+        [Math]::Min($rdata.VirtualSize, [uint64]$rdata.RawSize)
+    } else {
+        [uint64]$rdata.RawSize
+    }
+
+    if ($rva -lt $rdata.VirtualAddress -or $rva -ge ($rdata.VirtualAddress + $span)) {
+        return $null
+    }
+
+    $rawStart = $rdata.RawPointer + [int]($rva - $rdata.VirtualAddress)
+    $rawLimit = [Math]::Min($rdata.RawPointer + $rdata.RawSize, $rawStart + $MaxLen)
+    $searchCount = $rawLimit - $rawStart
+    if ($searchCount -le 0) {
+        return $null
+    }
+
+    $zeroPos = [Array]::IndexOf($Data, [byte]0, $rawStart, $searchCount)
+    if ($zeroPos -lt 0) {
+        return $null
+    }
+
+    try {
+        return [System.Text.Encoding]::UTF8.GetString($Data, $rawStart, $zeroPos - $rawStart)
+    } catch {
+        return $null
+    }
+}
+
+function Find-RipLeaTargets {
+    param(
+        [byte[]]$Data,
+        [PSCustomObject]$Pe,
+        [PSCustomObject]$TextSec,
+        [int]$StartOff,
+        [int]$EndOff
+    )
+
+    $results = New-Object System.Collections.Generic.List[object]
+    $textBaseVa = $Pe.ImageBase + $TextSec.VirtualAddress
+    $textRaw = $TextSec.RawPointer
+    $lo = [Math]::Max(0, $StartOff)
+    $hi = [Math]::Min($TextSec.RawSize - 7, $EndOff - 7)
+
+    for ($pos = $lo; $pos -le $hi; $pos++) {
+        $b0 = $Data[$textRaw + $pos]
+        if (($b0 -eq 0x48 -or $b0 -eq 0x4C) -and $Data[$textRaw + $pos + 1] -eq 0x8D) {
+            $b2 = $Data[$textRaw + $pos + 2]
+            if (($b2 -band 0xC7) -eq 0x05) {
+                $disp = [BitConverter]::ToInt32($Data, $textRaw + $pos + 3)
+                $instrVa = $textBaseVa + [uint64]$pos
+                $signedTarget = [int64]$instrVa + 7 + [int64]$disp
+                if ($signedTarget -gt 0) {
+                    $targetVa = [uint64]$signedTarget
+                    $strVal = Read-CStrAtVa -Data $Data -Pe $Pe -Va $targetVa
+                    if ($null -ne $strVal) {
+                        $results.Add([PSCustomObject]@{
+                            InstrVa  = $instrVa
+                            TargetVa = $targetVa
+                            Text     = $strVal
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    return $results
+}
+
+function Find-MaskedPatternMatches {
+    param(
+        [byte[]]$Data,
+        [int]$RegionStart,
+        [int]$RegionLength,
+        [int[]]$Pattern,
+        [int]$PivotIndex
+    )
+
+    $matches = New-Object System.Collections.Generic.List[int]
+    $patLen = $Pattern.Length
+    if ($RegionLength -lt $patLen) {
+        return $matches
+    }
+
+    $pivotByte = [byte]$Pattern[$PivotIndex]
+    $searchStart = $RegionStart + $PivotIndex
+    $searchEnd = $RegionStart + $RegionLength - $patLen + $PivotIndex
+
+    $cursor = $searchStart
+    while ($cursor -le $searchEnd) {
+        $count = $searchEnd - $cursor + 1
+        $hit = [Array]::IndexOf($Data, $pivotByte, $cursor, $count)
+        if ($hit -lt 0) {
+            break
+        }
+
+        $candStart = $hit - $PivotIndex
+        $matched = $true
+        for ($j = 0; $j -lt $patLen; $j++) {
+            $expected = $Pattern[$j]
+            if ($expected -ge 0 -and $Data[$candStart + $j] -ne [byte]$expected) {
+                $matched = $false
+                break
+            }
+        }
+
+        if ($matched) {
+            $matches.Add($candStart - $RegionStart)
+        }
+
+        $cursor = $hit + 1
+    }
+
+    return $matches
+}
+
+function Verify-PatchAnchors {
+    param(
+        [byte[]]$Data,
+        [PSCustomObject]$Pe,
+        [PSCustomObject]$TextSec,
+        [PSCustomObject]$Spec,
+        [int]$MatchStart
+    )
+
+    $textBaseVa = $Pe.ImageBase + $TextSec.VirtualAddress
+    $textRaw = $TextSec.RawPointer
+
+    if ($Spec.AnchorKind -eq 'region_gate') {
+        $backLeas = Find-RipLeaTargets -Data $Data -Pe $Pe -TextSec $TextSec `
+            -StartOff ($MatchStart - 32) -EndOff $MatchStart
+        $ajazzHit = $backLeas | Where-Object { $_.Text -ceq 'AJAZZ' } | Select-Object -First 1
+        if ($null -eq $ajazzHit) {
+            return $null
+        }
+
+        $fwdLeas = Find-RipLeaTargets -Data $Data -Pe $Pe -TextSec $TextSec `
+            -StartOff $MatchStart -EndOff ($MatchStart + 0x280)
+        $promptHit = $fwdLeas | Where-Object { $_.Text.StartsWith('This device is %1 version', [System.StringComparison]::Ordinal) } | Select-Object -First 1
+        if ($null -eq $promptHit) {
+            return $null
+        }
+
+        return ("anchors verified: 'AJAZZ' @ 0x{0:x}, 'This device is %1 version...' @ 0x{1:x}" -f $ajazzHit.InstrVa, $promptHit.InstrVa)
+    }
+
+    if ($Spec.AnchorKind -eq 'k1pro_dropdown') {
+        if ($Data[$textRaw + $MatchStart] -ne 0x48 -or
+            $Data[$textRaw + $MatchStart + 1] -ne 0x8D -or
+            $Data[$textRaw + $MatchStart + 2] -ne 0x0D) {
+            return $null
+        }
+
+        $disp = [BitConverter]::ToInt32($Data, $textRaw + $MatchStart + 3)
+        $matchVa = $textBaseVa + [uint64]$MatchStart
+        $signedTarget = [int64]$matchVa + 7 + [int64]$disp
+        if ($signedTarget -le 0) {
+            return $null
+        }
+        $k1proStr = Read-CStrAtVa -Data $Data -Pe $Pe -Va ([uint64]$signedTarget)
+        if ($k1proStr -cne 'K1Pro') {
+            return $null
+        }
+
+        $fwdLeas = Find-RipLeaTargets -Data $Data -Pe $Pe -TextSec $TextSec `
+            -StartOff $MatchStart -EndOff ($MatchStart + 0x80)
+        $zhUtf8 = [System.Text.Encoding]::UTF8.GetString([byte[]]@(0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87))
+        $zhHit = $fwdLeas | Where-Object { $_.Text -ceq $zhUtf8 } | Select-Object -First 1
+        if ($null -eq $zhHit) {
+            return $null
+        }
+
+        return ("anchors verified: 'K1Pro' @ 0x{0:x}, 'Chinese' @ 0x{1:x}" -f $matchVa, $zhHit.InstrVa)
+    }
+
+    Throw-PatchError "Unknown anchor kind: $($Spec.AnchorKind)"
+}
+
+function Get-SelectedSpecs {
+    param([bool]$WithK1Pro)
+
+    $regionSpec = [PSCustomObject]@{
+        PatchId          = 'region_gate'
+        UnpatchedPattern = [int[]]@(
+            0xFF, 0x15, -1, -1, -1, -1,
+            0x85, 0xC0,
+            0x74, 0x05,
+            0x45, 0x32, 0xFF,
+            0xEB, 0x03,
+            0x41, 0xB7, 0x01,
+            0xE8, -1, -1, -1, -1
+        )
+        PatchedPattern   = [int[]]@(
+            0xFF, 0x15, -1, -1, -1, -1,
+            0x85, 0xC0,
+            0x74, 0x05,
+            0x45, 0x32, 0xFF,
+            0xEB, 0x03,
+            0x41, 0xB7, 0x00,
+            0xE8, -1, -1, -1, -1
+        )
+        PivotIndex       = 16
+        PatchOffset      = 17
+        UnpatchedByte    = [byte]0x01
+        PatchedByte      = [byte]0x00
+        AnchorKind       = 'region_gate'
+    }
+
+    $list = New-Object System.Collections.Generic.List[object]
+    $list.Add($regionSpec)
+
+    if ($WithK1Pro) {
+        $k1proSpec = [PSCustomObject]@{
+            PatchId          = 'k1pro_dropdown'
+            UnpatchedPattern = [int[]]@(
+                0x48, 0x8D, 0x0D, -1, -1, -1, -1,
+                0xE8, -1, -1, -1, -1,
+                0x0F, 0xB6, 0xD8,
+                0x48, 0x8D, 0x8D, -1, -1, -1, -1,
+                0xFF, 0x15, -1, -1, -1, -1,
+                0x84, 0xDB,
+                0x74, -1
+            )
+            PatchedPattern   = [int[]]@(
+                0x48, 0x8D, 0x0D, -1, -1, -1, -1,
+                0xE8, -1, -1, -1, -1,
+                0x0F, 0xB6, 0xD8,
+                0x48, 0x8D, 0x8D, -1, -1, -1, -1,
+                0xFF, 0x15, -1, -1, -1, -1,
+                0x84, 0xDB,
+                0xEB, -1
+            )
+            PivotIndex       = 14
+            PatchOffset      = 30
+            UnpatchedByte    = [byte]0x74
+            PatchedByte      = [byte]0xEB
+            AnchorKind       = 'k1pro_dropdown'
+        }
+        $list.Add($k1proSpec)
+    }
+
+    return $list
+}
+
+function Inspect-PatchSite {
+    param(
+        [byte[]]$Data,
+        [PSCustomObject]$Pe,
+        [PSCustomObject]$Spec
+    )
+
+    $textSec = $Pe.Sections['.text']
+    $textBaseVa = $Pe.ImageBase + $textSec.VirtualAddress
+
+    $unpatchedHits = New-Object System.Collections.Generic.List[object]
+    $patchedHits = New-Object System.Collections.Generic.List[object]
+
+    foreach ($mStart in (Find-MaskedPatternMatches -Data $Data -RegionStart $textSec.RawPointer -RegionLength $textSec.RawSize -Pattern $Spec.UnpatchedPattern -PivotIndex $Spec.PivotIndex)) {
+        $details = Verify-PatchAnchors -Data $Data -Pe $Pe -TextSec $textSec -Spec $Spec -MatchStart $mStart
+        if ($null -ne $details) {
+            $unpatchedHits.Add([PSCustomObject]@{ Start = $mStart; Details = $details })
+        }
+    }
+
+    foreach ($mStart in (Find-MaskedPatternMatches -Data $Data -RegionStart $textSec.RawPointer -RegionLength $textSec.RawSize -Pattern $Spec.PatchedPattern -PivotIndex $Spec.PivotIndex)) {
+        $details = Verify-PatchAnchors -Data $Data -Pe $Pe -TextSec $textSec -Spec $Spec -MatchStart $mStart
+        if ($null -ne $details) {
+            $patchedHits.Add([PSCustomObject]@{ Start = $mStart; Details = $details })
+        }
+    }
+
+    $total = $unpatchedHits.Count + $patchedHits.Count
+    if ($total -eq 0) {
+        Throw-PatchError "[$($Spec.PatchId)] No anchor-verified match found. This StreamDock.exe build may be unsupported."
+    }
+    if ($total -gt 1) {
+        Throw-PatchError "[$($Spec.PatchId)] Ambiguous matches ($total verified sites); aborting fail-closed."
+    }
+
+    if ($unpatchedHits.Count -eq 1) {
+        $hit = $unpatchedHits[0]
+        $state = 'unpatched'
+        $expectedByte = $Spec.UnpatchedByte
+    } else {
+        $hit = $patchedHits[0]
+        $state = 'patched'
+        $expectedByte = $Spec.PatchedByte
+    }
+
+    $patchTextOff = $hit.Start + $Spec.PatchOffset
+    $fileOffset = $textSec.RawPointer + $patchTextOff
+    $va = $textBaseVa + [uint64]$patchTextOff
+    $actualByte = $Data[$fileOffset]
+    if ($actualByte -ne $expectedByte) {
+        Throw-PatchError ("[$($Spec.PatchId)] Internal byte mismatch at 0x{0:x}: expected 0x{1:x2}, found 0x{2:x2}." -f $fileOffset, $expectedByte, $actualByte)
+    }
+
+    return [PSCustomObject]@{
+        Spec          = $Spec
+        State         = $state
+        Va            = $va
+        FileOffset    = $fileOffset
+        AnchorDetails = $hit.Details
+    }
+}
+
+function Inspect-AllPatches {
+    param(
+        [byte[]]$Data,
+        [bool]$WithK1Pro
+    )
+
+    $pe = Parse-Pe32Plus -Data $Data
+    $statuses = New-Object System.Collections.Generic.List[object]
+    foreach ($spec in (Get-SelectedSpecs -WithK1Pro $WithK1Pro)) {
+        $statuses.Add((Inspect-PatchSite -Data $Data -Pe $pe -Spec $spec))
+    }
+    return $statuses
+}
+
+function Get-Sha256Hex {
+    param([byte[]]$Data)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash($Data)
+        return ([BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Assert-TargetNotRunning {
+    param([string]$TargetPath)
+
+    $targetNorm = [System.IO.Path]::GetFullPath($TargetPath).ToLowerInvariant()
+    $defaultNorm = [System.IO.Path]::GetFullPath($Script:DefaultTarget).ToLowerInvariant()
+
+    $procs = Get-CimInstance -ClassName Win32_Process -Filter "Name='StreamDock.exe'" -ErrorAction SilentlyContinue
+    foreach ($proc in $procs) {
+        $exePath = $proc.ExecutablePath
+        if ([string]::IsNullOrWhiteSpace($exePath)) {
+            if ($targetNorm -eq $defaultNorm) {
+                Throw-PatchError "StreamDock.exe (PID $($proc.ProcessId)) appears to be running (path unreadable); close Stream Dock before patching."
+            }
+            continue
+        }
+        $procNorm = [System.IO.Path]::GetFullPath($exePath).ToLowerInvariant()
+        if ($procNorm -eq $targetNorm) {
+            Throw-PatchError "StreamDock.exe is currently running (PID $($proc.ProcessId), $exePath); close Stream Dock before patching."
+        }
+    }
+}
+
+function Invoke-AtomicWriteBytes {
+    param(
+        [string]$TargetPath,
+        [byte[]]$Payload
+    )
+
+    $parent = Split-Path -Path $TargetPath -Parent
+    $leaf = Split-Path -Path $TargetPath -Leaf
+    $tmpPath = Join-Path -Path $parent -ChildPath ("{0}.tmp.{1}" -f $leaf, $PID)
+
+    try {
+        $fs = [System.IO.File]::Open($tmpPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $fs.Write($Payload, 0, $Payload.Length)
+            $fs.Flush($true)
+        } finally {
+            $fs.Dispose()
+        }
+        Move-Item -LiteralPath $tmpPath -Destination $TargetPath -Force
+    } catch [System.UnauthorizedAccessException] {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+        Throw-PatchError "Permission denied writing '$TargetPath'. If patching under Program Files, run from an elevated Administrator shell."
+    } catch {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
+function Write-StatusReport {
+    param(
+        [string]$TargetPath,
+        [string]$HashHex,
+        [System.Collections.Generic.List[object]]$Statuses
+    )
+
+    Write-LogLine "Target : $TargetPath"
+    Write-LogLine "SHA-256: $HashHex"
+    foreach ($st in $Statuses) {
+        Write-LogLine ("  - {0}: state={1} VA=0x{2:x} file_offset=0x{3:x} ({4})" -f `
+            $st.Spec.PatchId, $st.State, $st.Va, $st.FileOffset, $st.AnchorDetails)
+    }
+}
+
+$Script:ActiveOutputLog = $OutputLog
+if (-not [string]::IsNullOrEmpty($Script:ActiveOutputLog)) {
+    [System.IO.File]::WriteAllText($Script:ActiveOutputLog, '', [System.Text.Encoding]::UTF8)
+}
+
+try {
+    if ($FromBackup -and $Mode -ne 'Revert') {
+        Throw-PatchError '-FromBackup is only valid with -Mode Revert.'
+    }
+    if ($NoBackup -and $Mode -ne 'Apply') {
+        Throw-PatchError '-NoBackup is only valid with -Mode Apply.'
+    }
+
+    if (-not (Test-Path -LiteralPath $Target -PathType Leaf)) {
+        Throw-PatchError "Target file not found: $Target"
+    }
+    $resolvedTarget = (Resolve-Path -LiteralPath $Target).Path
+    $withK1Pro = [bool]$IncludeK1Pro
+
+    if ($Mode -eq 'Check') {
+        $data = [System.IO.File]::ReadAllBytes($resolvedTarget)
+        $statuses = Inspect-AllPatches -Data $data -WithK1Pro $withK1Pro
+        Write-StatusReport -TargetPath $resolvedTarget -HashHex (Get-Sha256Hex -Data $data) -Statuses $statuses
+        exit 0
+    }
+
+    if ((-not $NoElevate) -and (-not (Test-IsAdministrator))) {
+        if ($ElevatedChild) {
+            Throw-PatchError 'UAC elevation failed; process is still not running as Administrator.'
+        }
+
+        $hostExe = (Get-Process -Id $PID).Path
+        $tmpLog = [System.IO.Path]::GetTempFileName()
+        try {
+            $argParts = New-Object System.Collections.Generic.List[string]
+            $argParts.Add('-NoProfile')
+            $argParts.Add('-ExecutionPolicy')
+            $argParts.Add('Bypass')
+            $argParts.Add('-File')
+            $argParts.Add((Format-CliArg $PSCommandPath))
+            $argParts.Add('-Target')
+            $argParts.Add((Format-CliArg $resolvedTarget))
+            $argParts.Add('-Mode')
+            $argParts.Add($Mode)
+            $argParts.Add('-ElevatedChild')
+            $argParts.Add('-OutputLog')
+            $argParts.Add((Format-CliArg $tmpLog))
+            if ($IncludeK1Pro) { $argParts.Add('-IncludeK1Pro') }
+            if ($FromBackup) { $argParts.Add('-FromBackup') }
+            if ($NoBackup) { $argParts.Add('-NoBackup') }
+
+            $argString = [string]::Join(' ', $argParts)
+            try {
+                $proc = Start-Process -FilePath $hostExe -ArgumentList $argString -Verb RunAs -WindowStyle Hidden -PassThru -Wait
+            } catch [System.ComponentModel.Win32Exception] {
+                if ($_.Exception.NativeErrorCode -eq 1223) {
+                    Throw-PatchError 'UAC elevation was canceled by the user.'
+                }
+                throw
+            }
+
+            $logText = if (Test-Path -LiteralPath $tmpLog) {
+                [System.IO.File]::ReadAllText($tmpLog, [System.Text.Encoding]::UTF8)
+            } else {
+                ''
+            }
+            $exitCode = if ($null -ne $proc) { $proc.ExitCode } else { 1 }
+            if (-not [string]::IsNullOrEmpty($logText)) {
+                $trimmed = $logText.TrimEnd("`r", "`n")
+                if ($exitCode -eq 0) {
+                    Write-Output $trimmed
+                } else {
+                    Write-Error $trimmed
+                }
+            }
+            exit $exitCode
+        } finally {
+            if (Test-Path -LiteralPath $tmpLog) {
+                Remove-Item -LiteralPath $tmpLog -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    Assert-TargetNotRunning -TargetPath $resolvedTarget
+
+    if ($Mode -eq 'Apply') {
+        $original = [System.IO.File]::ReadAllBytes($resolvedTarget)
+        $origHash = Get-Sha256Hex -Data $original
+        $statuses = Inspect-AllPatches -Data $original -WithK1Pro $withK1Pro
+
+        $toFlip = @($statuses | Where-Object { $_.State -eq 'unpatched' })
+        if ($toFlip.Count -eq 0) {
+            Write-LogLine 'Already patched; no changes written.'
+            Write-StatusReport -TargetPath $resolvedTarget -HashHex $origHash -Statuses $statuses
+            exit 0
+        }
+
+        if (-not $NoBackup) {
+            $backupPath = "$resolvedTarget.bak"
+            if (-not (Test-Path -LiteralPath $backupPath)) {
+                try {
+                    [System.IO.File]::Copy($resolvedTarget, $backupPath, $false)
+                    Write-LogLine "Created backup: $backupPath"
+                } catch [System.UnauthorizedAccessException] {
+                    Throw-PatchError "Permission denied creating backup '$backupPath'. Run from an elevated Administrator shell."
+                }
+            } else {
+                Write-LogLine "Preserving existing backup: $backupPath"
+            }
+        }
+
+        $patched = [byte[]]::new($original.Length)
+        [Array]::Copy($original, $patched, $original.Length)
+
+        $expectedOffsets = New-Object System.Collections.Generic.HashSet[int]
+        foreach ($st in $toFlip) {
+            $patched[$st.FileOffset] = $st.Spec.PatchedByte
+            [void]$expectedOffsets.Add($st.FileOffset)
+        }
+
+        $actualDiffs = New-Object System.Collections.Generic.List[int]
+        for ($i = 0; $i -lt $original.Length; $i++) {
+            if ($original[$i] -ne $patched[$i]) {
+                $actualDiffs.Add($i)
+            }
+        }
+
+        if ($actualDiffs.Count -ne $expectedOffsets.Count) {
+            Throw-PatchError "Self-check failed: expected $($expectedOffsets.Count) byte diff(s), got $($actualDiffs.Count)."
+        }
+        foreach ($diffOff in $actualDiffs) {
+            if (-not $expectedOffsets.Contains($diffOff)) {
+                Throw-PatchError ("Self-check failed: unexpected diff at 0x{0:x}." -f $diffOff)
+            }
+        }
+
+        $verifyStatuses = Inspect-AllPatches -Data $patched -WithK1Pro $withK1Pro
+        if (@($verifyStatuses | Where-Object { $_.State -ne 'patched' }).Count -gt 0) {
+            Throw-PatchError "Post-patch verification failed: not all selected patches report 'patched'."
+        }
+
+        Invoke-AtomicWriteBytes -TargetPath $resolvedTarget -Payload $patched
+        $newHash = Get-Sha256Hex -Data ([System.IO.File]::ReadAllBytes($resolvedTarget))
+
+        Write-LogLine "Applied $($actualDiffs.Count) byte change(s)."
+        Write-LogLine "Old SHA-256: $origHash"
+        Write-LogLine "New SHA-256: $newHash"
+        foreach ($st in $verifyStatuses) {
+            Write-LogLine ("  - {0}: state={1} VA=0x{2:x} file_offset=0x{3:x}" -f $st.Spec.PatchId, $st.State, $st.Va, $st.FileOffset)
+        }
+        exit 0
+    }
+
+    if ($Mode -eq 'Revert') {
+        if ($FromBackup) {
+            $backupPath = "$resolvedTarget.bak"
+            if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
+                Throw-PatchError "Backup file not found: $backupPath"
+            }
+            $bakBytes = [System.IO.File]::ReadAllBytes($backupPath)
+            [void](Inspect-AllPatches -Data $bakBytes -WithK1Pro $withK1Pro)
+            $curHash = Get-Sha256Hex -Data ([System.IO.File]::ReadAllBytes($resolvedTarget))
+            $bakHash = Get-Sha256Hex -Data $bakBytes
+            if ($curHash -eq $bakHash) {
+                Write-LogLine 'Target already matches backup; no changes written.'
+                Write-LogLine "SHA-256: $curHash"
+                exit 0
+            }
+            Invoke-AtomicWriteBytes -TargetPath $resolvedTarget -Payload $bakBytes
+            $newHash = Get-Sha256Hex -Data ([System.IO.File]::ReadAllBytes($resolvedTarget))
+            Write-LogLine "Restored from backup: $backupPath"
+            Write-LogLine "Old SHA-256: $curHash"
+            Write-LogLine "New SHA-256: $newHash"
+            exit 0
+        }
+
+        $current = [System.IO.File]::ReadAllBytes($resolvedTarget)
+        $curHash = Get-Sha256Hex -Data $current
+        $statuses = Inspect-AllPatches -Data $current -WithK1Pro $withK1Pro
+
+        $toRevert = @($statuses | Where-Object { $_.State -eq 'patched' })
+        if ($toRevert.Count -eq 0) {
+            Write-LogLine 'Already unpatched; no changes written.'
+            Write-StatusReport -TargetPath $resolvedTarget -HashHex $curHash -Statuses $statuses
+            exit 0
+        }
+
+        $reverted = [byte[]]::new($current.Length)
+        [Array]::Copy($current, $reverted, $current.Length)
+
+        $expectedOffsets = New-Object System.Collections.Generic.HashSet[int]
+        foreach ($st in $toRevert) {
+            $reverted[$st.FileOffset] = $st.Spec.UnpatchedByte
+            [void]$expectedOffsets.Add($st.FileOffset)
+        }
+
+        $actualDiffs = New-Object System.Collections.Generic.List[int]
+        for ($i = 0; $i -lt $current.Length; $i++) {
+            if ($current[$i] -ne $reverted[$i]) {
+                $actualDiffs.Add($i)
+            }
+        }
+
+        if ($actualDiffs.Count -ne $expectedOffsets.Count) {
+            Throw-PatchError "Self-check failed: expected $($expectedOffsets.Count) byte diff(s), got $($actualDiffs.Count)."
+        }
+        foreach ($diffOff in $actualDiffs) {
+            if (-not $expectedOffsets.Contains($diffOff)) {
+                Throw-PatchError ("Self-check failed: unexpected diff at 0x{0:x}." -f $diffOff)
+            }
+        }
+
+        $verifyStatuses = Inspect-AllPatches -Data $reverted -WithK1Pro $withK1Pro
+        if (@($verifyStatuses | Where-Object { $_.State -ne 'unpatched' }).Count -gt 0) {
+            Throw-PatchError "Post-revert verification failed: not all selected patches report 'unpatched'."
+        }
+
+        Invoke-AtomicWriteBytes -TargetPath $resolvedTarget -Payload $reverted
+        $newHash = Get-Sha256Hex -Data ([System.IO.File]::ReadAllBytes($resolvedTarget))
+
+        Write-LogLine "Reverted $($actualDiffs.Count) byte change(s)."
+        Write-LogLine "Old SHA-256: $curHash"
+        Write-LogLine "New SHA-256: $newHash"
+        foreach ($st in $verifyStatuses) {
+            Write-LogLine ("  - {0}: state={1} VA=0x{2:x} file_offset=0x{3:x}" -f $st.Spec.PatchId, $st.State, $st.Va, $st.FileOffset)
+        }
+        exit 0
+    }
+} catch {
+    $errMsg = $_.Exception.Message
+    if (-not [string]::IsNullOrEmpty($Script:ActiveOutputLog)) {
+        [System.IO.File]::AppendAllText($Script:ActiveOutputLog, $errMsg + [Environment]::NewLine, [System.Text.Encoding]::UTF8)
+    }
+    Write-Error $errMsg
+    exit 1
+}
